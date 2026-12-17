@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { softwarePreview } from "./softwarePreview";
 import * as THREE from "three";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
@@ -93,35 +94,93 @@ export function HeroScene({ preset, onPresetChange, lang }: HeroSceneProps) {
     const container = mountRef.current;
     if (!container) return;
 
-    let renderer: THREE.WebGLRenderer;
-    try {
-      renderer = new THREE.WebGLRenderer({
-        antialias: true,
-        alpha: true,
-        powerPreference: "high-performance",
-      });
-    } catch {
-      queueMicrotask(() => setWebglFailed(true));
-      return;
-    }
-
-    const width = container.clientWidth || 560;
-    const height = container.clientHeight || 520;
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    renderer.setSize(width, height);
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.25;
-    container.appendChild(renderer.domElement);
-
+    let disposed = false;
+    let frameId = 0;
+    let renderer: THREE.WebGLRenderer | undefined;
+    let envTarget: THREE.WebGLRenderTarget | undefined;
+    let drawSoftware: ReturnType<typeof softwarePreview> | undefined;
     const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(34, width / height, 0.1, 100);
+    const camera = new THREE.PerspectiveCamera(34, 1, 0.1, 100);
     camera.position.set(0, 0.25, 6.2);
 
-    const pmrem = new THREE.PMREMGenerator(renderer);
-    const roomEnv = new RoomEnvironment();
-    const envTarget = pmrem.fromScene(roomEnv, 0.04);
-    scene.environment = envTarget.texture;
-    roomEnv.dispose();
+    function fail(error: unknown) {
+      if (disposed) return;
+      console.error("STL preview failed", error);
+      setWebglFailed(true);
+    }
+
+    function resize() {
+      const width = container!.clientWidth;
+      const height = container!.clientHeight;
+      if (!width || !height) return;
+      camera.aspect = width / height;
+      camera.updateProjectionMatrix();
+      if (renderer) {
+        renderer.setSize(width, height, false);
+      } else {
+        canvas.width = width;
+        canvas.height = height;
+      }
+      needsDraw = true;
+    }
+
+    let needsDraw = true;
+    let canvas = document.createElement("canvas");
+    canvas.style.cssText = "display:block;width:100%;height:100%";
+    container.appendChild(canvas);
+
+    function switchToCanvas() {
+      canvas.removeEventListener("webglcontextlost", switchToCanvas);
+      envTarget?.dispose();
+      envTarget = undefined;
+      scene.environment = null;
+      renderer?.dispose();
+      renderer = undefined;
+      const replacement = canvas.cloneNode(false) as HTMLCanvasElement;
+      canvas.replaceWith(replacement);
+      canvas = replacement;
+      try {
+        drawSoftware = softwarePreview(canvas);
+        resize();
+      } catch (error) {
+        fail(error);
+      }
+    }
+
+    try {
+      const context = canvas.getContext("webgl2", { alpha: true, antialias: true })
+        ?? canvas.getContext("webgl2", { alpha: true, antialias: false });
+      if (!context) throw new Error("WebGL 2 unavailable");
+      renderer = new THREE.WebGLRenderer({ canvas, context, alpha: true });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.25;
+      canvas.addEventListener("webglcontextlost", switchToCanvas);
+      resize();
+    } catch (error) {
+      console.warn("Using canvas STL preview", error);
+      switchToCanvas();
+    }
+
+    // PMREM requires renderable floating-point textures, often restricted in previews.
+    if (renderer?.extensions.has("EXT_color_buffer_float")) {
+      let pmrem: THREE.PMREMGenerator | undefined;
+      let room: RoomEnvironment | undefined;
+      try {
+        pmrem = new THREE.PMREMGenerator(renderer);
+        room = new RoomEnvironment();
+        envTarget = pmrem.fromScene(room, 0.04);
+        scene.environment = envTarget.texture;
+      } catch (error) {
+        console.warn("Using direct studio lighting", error);
+        renderer.setRenderTarget(null);
+        renderer.resetState();
+      } finally {
+        room?.dispose();
+        pmrem?.dispose();
+      }
+    }
+    if (!scene.environment) scene.add(new THREE.HemisphereLight(0xffffff, 0x476358, 1.5));
 
     // Studio jewelry lighting
     const keyLight = new THREE.DirectionalLight(0xfff8ea, 2.2);
@@ -219,13 +278,18 @@ export function HeroScene({ preset, onPresetChange, lang }: HeroSceneProps) {
     }
 
     // Load the user's anillo-ballena.stl file
-    let disposed = false;
+    let model: THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial> | undefined;
     const loader = new STLLoader();
     loader.load(
       "/models/anillo-ballena.stl",
       (geometry) => {
         if (disposed) {
           geometry.dispose();
+          return;
+        }
+        if (!geometry.attributes.position?.count) {
+          geometry.dispose();
+          fail(new Error("Empty STL"));
           return;
         }
         geometry.computeBoundingBox();
@@ -244,8 +308,8 @@ export function HeroScene({ preset, onPresetChange, lang }: HeroSceneProps) {
         ringGroup.add(mesh);
         disposables.push(geometry);
 
-        setLoadProgress(100);
-        setModelReady(true);
+        model = mesh;
+        frameId = requestAnimationFrame(animate);
       },
       (xhr) => {
         if (disposed) return;
@@ -253,11 +317,7 @@ export function HeroScene({ preset, onPresetChange, lang }: HeroSceneProps) {
           setLoadProgress(Math.min(99, Math.round((xhr.loaded / xhr.total) * 100)));
         }
       },
-      () => {
-        if (!disposed) {
-          setWebglFailed(true);
-        }
-      }
+      fail
     );
 
     // Pointer interaction for smooth 360 inspection
@@ -273,11 +333,13 @@ export function HeroScene({ preset, onPresetChange, lang }: HeroSceneProps) {
 
     const onPointerMove = (event: PointerEvent) => {
       const rect = container.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
       const nx = ((event.clientX - rect.left) / rect.width) * 2 - 1;
       const ny = ((event.clientY - rect.top) / rect.height) * 2 - 1;
       targetPointerX = nx * 0.4;
       targetPointerY = ny * 0.25;
       if (isDragging) {
+        needsDraw = true;
         dragOffsetY += (event.clientX - lastClientX) * 0.009;
         dragOffsetX += (event.clientY - lastClientY) * 0.006;
         dragOffsetX = Math.max(-0.9, Math.min(0.9, dragOffsetX));
@@ -311,44 +373,44 @@ export function HeroScene({ preset, onPresetChange, lang }: HeroSceneProps) {
     window.addEventListener("pointerup", onPointerUp);
     container.addEventListener("pointerleave", onPointerLeave);
 
-    const resizeObserver = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        const w = entry.contentRect.width;
-        const h = entry.contentRect.height;
-        if (w > 0 && h > 0) {
-          camera.aspect = w / h;
-          camera.updateProjectionMatrix();
-          renderer.setSize(w, h);
-        }
-      }
-    });
+    const resizeObserver = new ResizeObserver(resize);
     resizeObserver.observe(container);
 
     const reducedMotion = window.matchMedia(
       "(prefers-reduced-motion: reduce)"
     ).matches;
 
-    const clock = new THREE.Clock();
-    let frameId = 0;
+    let firstFrame = true;
+    let startTime: number | undefined;
     let lastAppliedPreset: RingPreset | null = null;
 
-    const animate = () => {
-      frameId = requestAnimationFrame(animate);
-      const elapsed = clock.getElapsedTime();
+    const animate = (time: number) => {
+      if (disposed || !model) return;
+      if (!container.clientWidth || !container.clientHeight) {
+        frameId = requestAnimationFrame(animate);
+        return;
+      }
+      startTime ??= time;
+      const elapsed = (time - startTime) / 1000;
 
       const active = presetRef.current;
       if (active !== lastAppliedPreset) {
+        needsDraw = true;
         lastAppliedPreset = active;
         const cfg = PRESET_META[active];
         ringMaterial.color.setHex(cfg.colorHex);
         ringMaterial.emissive.setHex(cfg.emissiveHex);
         ringMaterial.emissiveIntensity = cfg.emissiveIntensity;
-        ringMaterial.metalness = cfg.metalness;
+        ringMaterial.metalness = renderer && !scene.environment ? Math.min(0.55, cfg.metalness) : cfg.metalness;
         ringMaterial.roughness = cfg.roughness;
         ringMaterial.envMapIntensity = cfg.envMapIntensity;
         ringMaterial.needsUpdate = true;
       }
 
+      if (drawSoftware && !needsDraw) {
+        frameId = requestAnimationFrame(animate);
+        return;
+      }
       currentPointerX += (targetPointerX - currentPointerX) * 0.06;
       currentPointerY += (targetPointerY - currentPointerY) * 0.06;
 
@@ -374,10 +436,31 @@ export function HeroScene({ preset, onPresetChange, lang }: HeroSceneProps) {
         node.mesh.rotation.y = elapsed * 0.7;
       }
 
-      renderer.render(scene, camera);
+      try {
+        if (renderer) {
+          renderer.render(scene, camera);
+          if (renderer.getContext().isContextLost()) {
+            switchToCanvas();
+            frameId = requestAnimationFrame(animate);
+            return;
+          }
+        } else if (drawSoftware) {
+          drawSoftware(model, camera);
+        } else {
+          return;
+        }
+        needsDraw = false;
+        if (firstFrame) {
+          firstFrame = false;
+          setModelReady(true);
+        }
+      } catch (error) {
+        if (!renderer) return fail(error);
+        console.warn("WebGL draw failed, switching to canvas", error);
+        switchToCanvas();
+      }
+      frameId = requestAnimationFrame(animate);
     };
-
-    animate();
 
     return () => {
       disposed = true;
@@ -390,14 +473,12 @@ export function HeroScene({ preset, onPresetChange, lang }: HeroSceneProps) {
       for (const item of disposables) {
         item.dispose();
       }
-      envTarget.dispose();
-      pmrem.dispose();
-      renderer.dispose();
-      if (renderer.domElement.parentElement === container) {
-        container.removeChild(renderer.domElement);
-      }
+      canvas.removeEventListener("webglcontextlost", switchToCanvas);
+      envTarget?.dispose();
+      renderer?.dispose();
+      canvas.remove();
     };
-  }, []);
+  }, [webglFailed]);
 
   const meta = PRESET_META[preset];
 
