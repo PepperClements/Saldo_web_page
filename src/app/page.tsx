@@ -14,7 +14,8 @@ import {
   Smartphone,
   Sparkles,
 } from "lucide-react";
-import { HeroScene, type RingPreset } from "@/components/HeroScene";
+import type { RingPreset } from "@/data/ringPresets";
+import { HeroScene } from "@/components/HeroScene";
 import {
   InteractiveWorkspace,
   type WorkspaceTab,
